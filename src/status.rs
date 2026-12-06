@@ -9,6 +9,7 @@
 //! [`wait_while_paused`] before starting an asset, so assets already in progress finish
 //! normally. Processing always starts unpaused.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use log::{error, info, warn};
 use serde::Serialize;
@@ -257,6 +258,7 @@ impl Tracker {
         Snapshot {
             now,
             paused: is_paused(),
+            actions: crate::actions::view(),
             started_at: self.started_at,
             immich_url: immich_url.map(|url| url.trim_end_matches('/').to_owned()),
             batch: BatchSnapshot {
@@ -327,6 +329,7 @@ struct FinishedSnapshot {
 struct Snapshot {
     now: u64,
     paused: bool,
+    actions: crate::actions::State,
     started_at: u64,
     immich_url: Option<String>,
     batch: BatchSnapshot,
@@ -360,10 +363,10 @@ pub fn set_paused(paused: bool) {
     }
 }
 
-/// Waits until processing is not paused. Keeps the health check green meanwhile: a paused
-/// process is not a hung one.
+/// Waits until processing is neither paused nor waiting for an erase to finish. Keeps the
+/// health check green meanwhile: a paused process is not a hung one.
 pub async fn wait_while_paused() {
-    while is_paused() {
+    while is_paused() || crate::actions::is_erasing() {
         mark_activity();
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
@@ -383,9 +386,13 @@ fn tracker() -> MutexGuard<'static, Tracker> {
         .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Records that the initial pass is fetching the list of assets (this can take minutes).
+/// Records that a pass over the library is fetching the list of assets (this can take
+/// minutes); the counters of the previous pass are cleared.
 pub fn set_batch_listing() {
-    tracker().batch_listing = true;
+    let mut state = tracker();
+    state.batch_listing = true;
+    state.batch_total = None;
+    state.batch = Counters::default();
 }
 
 /// Records how many assets the initial pass over the library will go through.
@@ -474,7 +481,14 @@ pub fn route(request: &str, immich_url: Option<&str>) -> Response {
     if method == "POST" {
         if !matches!(
             path,
-            "/api/pause" | "/api/resume" | "/api/settings" | "/api/settings/reset"
+            "/api/pause"
+                | "/api/resume"
+                | "/api/settings"
+                | "/api/settings/reset"
+                | "/api/actions/new-pass"
+                | "/api/actions/erase-ai"
+                | "/api/try"
+                | "/api/random-asset"
         ) {
             return not_found;
         }
@@ -506,11 +520,17 @@ pub fn route(request: &str, immich_url: Option<&str>) -> Response {
                 json_status()
             }
             "/api/settings/reset" => settings_response(settings::reset()),
-            _ => settings_response(
+            "/api/actions/new-pass" => {
+                action_response(crate::actions::request_new_pass(), immich_url)
+            }
+            "/api/actions/erase-ai" => action_response(crate::actions::start_erase(), immich_url),
+            "/api/settings" => settings_response(
                 serde_json::from_str::<Tunables>(body)
                     .map_err(|err| format!("Invalid settings: {err}"))
                     .and_then(|tunables| settings::update(&tunables)),
             ),
+            // `/api/try` and `/api/random-asset` are answered asynchronously in `serve`.
+            _ => not_found,
         };
     }
     if method != "GET" {
@@ -530,6 +550,7 @@ pub fn route(request: &str, immich_url: Option<&str>) -> Response {
         },
         "/api/status" => json_status(),
         "/api/settings" => settings_response(Ok(())),
+        "/api/log" => json_response(&crate::journal::lines()),
         _ => path
             .strip_prefix("/thumbnail/")
             .and_then(|id| Uuid::parse_str(id).ok())
@@ -541,6 +562,23 @@ pub fn route(request: &str, immich_url: Option<&str>) -> Response {
                 cache_control: "private, max-age=3600",
                 body: bytes,
             }),
+    }
+}
+
+fn action_response(result: Result<(), String>, immich_url: Option<&str>) -> Response {
+    match result {
+        Ok(()) => Response {
+            status: "200 OK",
+            content_type: "application/json",
+            cache_control: "no-store",
+            body: Bytes::from(snapshot_json(immich_url)),
+        },
+        Err(message) => Response {
+            status: "409 Conflict",
+            content_type: "text/plain; charset=utf-8",
+            cache_control: "no-store",
+            body: Bytes::from(message),
+        },
     }
 }
 
@@ -594,6 +632,227 @@ async fn read_request(stream: &mut TcpStream) -> Option<String> {
     Some(String::from_utf8_lossy(&data).into_owned())
 }
 
+/// A prompt to try on one asset, with the settings being edited.
+#[derive(serde::Deserialize)]
+struct TryRequest {
+    /// Asset ID, or any text containing it (an Immich link).
+    asset: String,
+    settings: Tunables,
+}
+
+#[derive(Serialize)]
+struct TryResult {
+    asset_id: Uuid,
+    description: String,
+    prompt: String,
+    seconds: f64,
+    thumbnail: String,
+}
+
+/// Finds the first UUID in a text, such as an Immich link to a photo.
+#[must_use]
+pub fn find_asset_id(text: &str) -> Option<Uuid> {
+    text.split(|character: char| !(character.is_ascii_hexdigit() || character == '-'))
+        .find_map(|part| Uuid::parse_str(part).ok())
+}
+
+fn text_response(status: &'static str, message: String) -> Response {
+    Response {
+        status,
+        content_type: "text/plain; charset=utf-8",
+        cache_control: "no-store",
+        body: Bytes::from(message),
+    }
+}
+
+fn json_response<T: Serialize>(value: &T) -> Response {
+    Response {
+        status: "200 OK",
+        content_type: "application/json",
+        cache_control: "no-store",
+        body: Bytes::from(serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned())),
+    }
+}
+
+/// Describes one asset with the settings being edited, without writing anything to Immich.
+async fn try_response(body: &str) -> Response {
+    let request: TryRequest = match serde_json::from_str(body) {
+        Ok(request) => request,
+        Err(err) => return text_response("400 Bad Request", format!("Invalid request: {err}")),
+    };
+    if let Err(message) = request.settings.validate() {
+        return text_response("400 Bad Request", message);
+    }
+    let Some(asset_id) = find_asset_id(&request.asset) else {
+        return text_response(
+            "400 Bad Request",
+            "No asset ID found (paste an Immich photo link or ID)".to_owned(),
+        );
+    };
+    let (Some(api), Some(host_manager)) = (crate::actions::api(), HOST_MANAGER.get()) else {
+        return text_response("503 Service Unavailable", "Not ready yet".to_owned());
+    };
+    let tunables = request.settings;
+    let thumbnail = match api
+        .get_thumbnail_bytes(&asset_id, tunables.thumbnail_size)
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(err) => return text_response("502 Bad Gateway", err.user_message()),
+    };
+    let context = crate::config::ProcessingContext::new(
+        &api,
+        &tunables.prompt,
+        host_manager,
+        tunables.overwrite_policy,
+        tunables.enrich_prompt,
+        false,
+        false,
+    );
+    let prompt = crate::prompt_enricher::enrich_prompt_if_needed(&context, &asset_id)
+        .await
+        .unwrap_or_else(|| tunables.prompt.clone());
+    let options = crate::host_manager::RequestOptions {
+        model_name: tunables.model_name.clone(),
+        reasoning_effort: tunables.reasoning_effort.clone(),
+        timeout: tunables.timeout,
+        max_retries: std::num::NonZeroU32::new(1),
+        retry_delay: Duration::from_secs(0),
+        max_image_size: tunables.max_image_size,
+    };
+    let started = std::time::Instant::now();
+    match host_manager
+        .analyze_image_with(thumbnail.clone(), &prompt, asset_id, &options)
+        .await
+    {
+        Ok(analysis) => json_response(&TryResult {
+            asset_id,
+            description: analysis.description,
+            prompt,
+            seconds: started.elapsed().as_secs_f64(),
+            thumbnail: format!(
+                "data:{};base64,{}",
+                image_content_type(&thumbnail),
+                STANDARD.encode(&thumbnail)
+            ),
+        }),
+        Err(err) => text_response("502 Bad Gateway", err.user_message()),
+    }
+}
+
+async fn random_response() -> Response {
+    let Some(api) = crate::actions::api() else {
+        return text_response("503 Service Unavailable", "Not ready yet".to_owned());
+    };
+    match api.random_asset().await {
+        Ok(Some(asset_id)) => json_response(&asset_id),
+        Ok(None) => text_response("404 Not Found", "No asset found".to_owned()),
+        Err(err) => text_response("502 Bad Gateway", err.user_message()),
+    }
+}
+
+/// Assets shown per page of the history.
+const HISTORY_PAGE_SIZE: usize = 50;
+
+#[derive(Serialize)]
+struct HistoryItem {
+    asset_id: String,
+    file_name: Option<String>,
+    date: Option<String>,
+    description: String,
+}
+
+#[derive(Serialize)]
+struct HistoryPage {
+    page: usize,
+    has_more: bool,
+    items: Vec<HistoryItem>,
+}
+
+/// The text of the AI block of a description (what the model wrote), if it has one.
+fn ai_text(description: &str) -> Option<String> {
+    let block = crate::utils::get_ai_block_pattern().find(description)?;
+    Some(
+        block
+            .as_str()
+            .trim_start_matches("[AI]")
+            .trim_end_matches("[/AI]")
+            .trim()
+            .to_owned(),
+    )
+}
+
+/// One page of AI descriptions from Immich, optionally only those containing `query`.
+async fn history_response(query_string: &str) -> Response {
+    let Some(api) = crate::actions::api() else {
+        return text_response("503 Service Unavailable", "Not ready yet".to_owned());
+    };
+    let mut page: usize = 1;
+    let mut query = String::new();
+    for (key, value) in url::form_urlencoded::parse(query_string.as_bytes()) {
+        match key.as_ref() {
+            "page" => page = value.parse().unwrap_or(1).max(1),
+            "q" => value.trim().clone_into(&mut query),
+            _ => {}
+        }
+    }
+    let search = if query.is_empty() {
+        "[AI]"
+    } else {
+        query.as_str()
+    };
+    match api.description_page(search, page, HISTORY_PAGE_SIZE).await {
+        Ok((assets, has_more)) => {
+            let mut items: Vec<HistoryItem> = assets
+                .into_iter()
+                .filter_map(|asset| {
+                    let description = ai_text(asset.exif_info?.description.as_deref()?)?;
+                    Some(HistoryItem {
+                        asset_id: asset.id,
+                        file_name: asset.original_file_name,
+                        date: asset.file_created_at,
+                        description,
+                    })
+                })
+                .collect();
+            items.sort_by(|left, right| right.date.cmp(&left.date));
+            json_response(&HistoryPage {
+                page,
+                has_more,
+                items,
+            })
+        }
+        Err(err) => text_response("502 Bad Gateway", err.user_message()),
+    }
+}
+
+/// A thumbnail kept in memory, or else the small rendition fetched from Immich.
+async fn thumbnail_response(path: &str) -> Response {
+    let Some(asset_id) = path.strip_prefix("/thumbnail/").and_then(find_asset_id) else {
+        return text_response("404 Not Found", "Not found".to_owned());
+    };
+    let bytes = if let Some(bytes) = thumbnail(asset_id) {
+        bytes
+    } else {
+        let Some(api) = crate::actions::api() else {
+            return text_response("503 Service Unavailable", "Not ready yet".to_owned());
+        };
+        match api
+            .get_thumbnail_bytes(&asset_id, crate::args::ThumbnailSize::Thumbnail)
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) => return text_response("502 Bad Gateway", err.user_message()),
+        }
+    };
+    Response {
+        status: "200 OK",
+        content_type: image_content_type(&bytes),
+        cache_control: "private, max-age=3600",
+        body: bytes,
+    }
+}
+
 async fn models_response() -> Response {
     let models = match HOST_MANAGER.get() {
         Some(host_manager) => host_manager.available_models().await,
@@ -607,14 +866,96 @@ async fn models_response() -> Response {
     }
 }
 
-async fn serve(mut stream: TcpStream, immich_url: Option<String>) {
+/// How the status page is served.
+#[derive(Clone, Debug)]
+pub struct PageConfig {
+    /// Address to listen on.
+    pub bind: String,
+    /// Port to listen on; 0 disables the page.
+    pub port: u16,
+    /// Immich URL, for the "Open in Immich" links.
+    pub immich_url: Option<String>,
+    /// User name expected when a password is set.
+    pub user: String,
+    /// Password for HTTP Basic authentication; `None` leaves the page open.
+    pub password: Option<String>,
+}
+
+/// Compares two byte strings in a time that does not depend on where they differ.
+fn same_bytes(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0_u8, |diff, (left_byte, right_byte)| {
+                diff | (left_byte ^ right_byte)
+            })
+            == 0
+}
+
+/// Whether the request carries the expected HTTP Basic credentials (always true without a
+/// password).
+#[must_use]
+pub fn authorized(request: &str, user: &str, password: Option<&str>) -> bool {
+    let Some(secret) = password else {
+        return true;
+    };
+    let expected = format!("{user}:{secret}");
+    request
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("authorization"))
+        .filter_map(|(_, value)| {
+            let (scheme, encoded) = value.trim().split_once(' ')?;
+            scheme
+                .eq_ignore_ascii_case("basic")
+                .then(|| STANDARD.decode(encoded.trim()).ok())
+                .flatten()
+        })
+        .any(|decoded| same_bytes(&decoded, expected.as_bytes()))
+}
+
+async fn serve(mut stream: TcpStream, config: Arc<PageConfig>) {
     let Some(request) = read_request(&mut stream).await else {
         return;
     };
-    let response = if request.starts_with("GET /api/models ") {
+    if !authorized(&request, &config.user, config.password.as_deref()) {
+        let _: std::io::Result<()> = stream
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"immich-analyze\", charset=\"UTF-8\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return;
+    }
+    let sends_json = request
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .any(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("content-type")
+                && value.trim().starts_with("application/json")
+        });
+    let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+    let target = request
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap_or_default();
+    let (path, query_string) = target.split_once('?').unwrap_or((target, ""));
+    let is_get = request.starts_with("GET ");
+    let response = if is_get && path == "/api/models" {
         models_response().await
+    } else if is_get && path == "/api/history" {
+        history_response(query_string).await
+    } else if is_get && path.starts_with("/thumbnail/") {
+        thumbnail_response(path).await
+    } else if request.starts_with("POST /api/try ") && sends_json {
+        try_response(body).await
+    } else if request.starts_with("POST /api/random-asset ") && sends_json {
+        random_response().await
     } else {
-        route(&request, immich_url.as_deref())
+        route(&request, config.immich_url.as_deref())
     };
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nConnection: close\r\n\r\n",
@@ -628,30 +969,52 @@ async fn serve(mut stream: TcpStream, immich_url: Option<String>) {
     }
 }
 
-/// Starts the status page server on `bind:port`. Does nothing when `port` is 0.
+/// Starts the status page server. Does nothing when the port is 0.
 ///
-/// The page has no authentication and shows thumbnails and descriptions: keep the default
-/// `127.0.0.1` bind address unless the port is only reachable from a trusted network.
-pub async fn start_status_server(bind: String, port: u16, immich_url: Option<String>) {
-    if port == 0 {
+/// Without a password, the page has no authentication and shows thumbnails and descriptions:
+/// keep the default `127.0.0.1` bind address, set a password, or put it behind an
+/// authenticating reverse proxy.
+pub async fn start_status_server(config: PageConfig) {
+    if config.port == 0 {
         return;
     }
     // Start the clock now, so the throughput is measured from startup.
     drop(tracker());
 
-    let listener = match TcpListener::bind((bind.as_str(), port)).await {
+    let listener = match TcpListener::bind((config.bind.as_str(), config.port)).await {
         Ok(listener) => listener,
         Err(err) => {
-            warn!("Failed to start status page on {bind}:{port}: {err}");
+            warn!(
+                "Failed to start status page on {}:{}: {err}",
+                config.bind, config.port
+            );
             return;
         }
     };
-    info!("Status page listening on http://{bind}:{port}/");
+    info!(
+        "Status page listening on http://{}:{}/ ({})",
+        config.bind,
+        config.port,
+        if config.password.is_some() {
+            "password protected"
+        } else {
+            "no password"
+        }
+    );
+    if config.password.is_none()
+        && !matches!(config.bind.as_str(), "127.0.0.1" | "::1" | "localhost")
+    {
+        warn!(
+            "The status page listens on {} without a password: anyone who can reach it can see your thumbnails and change the settings",
+            config.bind
+        );
+    }
 
+    let shared = Arc::new(config);
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
-                tokio::spawn(serve(stream, immich_url.clone()));
+                tokio::spawn(serve(stream, Arc::clone(&shared)));
             }
             Err(err) => error!("Status page accept error: {err}"),
         }
@@ -660,7 +1023,9 @@ pub async fn start_status_server(bind: String, port: u16, immich_url: Option<Str
 
 #[cfg(test)]
 mod tests {
-    use super::{Outcome, RECENT_CAPACITY, Source, Tracker, is_paused, route};
+    use super::{
+        Outcome, RECENT_CAPACITY, Source, Tracker, authorized, find_asset_id, is_paused, route,
+    };
     use bytes::Bytes;
     use uuid::Uuid;
 
@@ -775,5 +1140,33 @@ mod tests {
         );
         assert_eq!(resume.status, "200 OK");
         assert!(!is_paused());
+    }
+
+    #[test]
+    fn basic_authentication_is_checked_only_with_a_password() {
+        let open = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+        assert!(authorized(open, "admin", None));
+        assert!(!authorized(open, "admin", Some("secret")));
+
+        // "admin:secret" and "admin:wrong" in base64.
+        let good = "GET / HTTP/1.1\r\nAuthorization: Basic YWRtaW46c2VjcmV0\r\n\r\n";
+        let bad = "GET / HTTP/1.1\r\nauthorization: basic YWRtaW46d3Jvbmc=\r\n\r\n";
+        assert!(authorized(good, "admin", Some("secret")));
+        assert!(!authorized(bad, "admin", Some("secret")));
+        assert!(!authorized(good, "other", Some("secret")));
+    }
+
+    #[test]
+    fn asset_id_is_found_in_an_immich_link() {
+        let id = "8d9a8710-7da2-4f62-90fc-ccb91b04d101";
+        assert_eq!(
+            find_asset_id(&format!("https://immich.example.com/photos/{id}?x=1")),
+            Some(Uuid::parse_str(id).expect("valid UUID"))
+        );
+        assert_eq!(
+            find_asset_id(id).map(|found| found.to_string()),
+            Some(id.to_owned())
+        );
+        assert_eq!(find_asset_id("no id here"), None);
     }
 }

@@ -18,6 +18,7 @@
 //! All modules are public so the individual pieces can be reused, but treat everything below the
 //! entry points as internal: those APIs may change in any release without a major version bump.
 
+pub mod actions;
 pub mod args;
 pub mod asset_processing;
 pub mod config;
@@ -25,6 +26,7 @@ pub mod error;
 pub mod health;
 pub mod host_manager;
 pub mod immich_api;
+pub mod journal;
 pub mod monitor;
 pub mod progress;
 pub mod prompt_enricher;

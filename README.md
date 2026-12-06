@@ -185,6 +185,8 @@ IMMICH_API_URL=http://localhost:2283 IMMICH_API_KEY=your_key nix run github:tima
 | `IMMICH_ANALYZE_SETTINGS_FILE` | JSON file where settings changed on the status page are saved; when it exists it takes precedence over the prompt, model, max concurrency and reasoning effort given in the environment | unset |
 | `IMMICH_ANALYZE_STATUS_PORT` | Port for the status web page (0 to disable) | `0` |
 | `IMMICH_ANALYZE_STATUS_BIND` | Address the status web page listens on; set `0.0.0.0` in Docker and publish the port | `127.0.0.1` |
+| `IMMICH_ANALYZE_STATUS_PASSWORD` | Password for the status page (HTTP Basic authentication); unset = no password | unset |
+| `IMMICH_ANALYZE_STATUS_USER` | User name for the status page when a password is set | `admin` |
 | `IMMICH_ANALYZE_WAIT_FOR_IMMICH` | Wait for Immich to become available on startup | `true` |
 | `IMMICH_ANALYZE_WAIT_TIMEOUT` | Maximum time in seconds to wait for Immich (0 = no limit) | `120` |
 | `IMMICH_ANALYZE_WAIT_RETRY_INTERVAL` | Interval in seconds between retry attempts when waiting | `5` |
@@ -265,6 +267,10 @@ Options:
           JSON file where settings changed on the status page are saved; when it exists, it takes precedence over the prompt, model, max concurrency and reasoning effort given here
       --status-port <STATUS_PORT>
           Port for the status web page (0 to disable) [default: 0]
+      --status-user <STATUS_USER>
+          User name for the status page when a password is set [default: admin]
+      --status-password <STATUS_PASSWORD>
+          Password protecting the status page (HTTP Basic authentication); unset = no password [env: IMMICH_ANALYZE_STATUS_PASSWORD]
       --status-bind <STATUS_BIND>
           Address the status web page listens on (use 0.0.0.0 to reach it from outside a container) [default: 127.0.0.1]
   -h, --help
@@ -353,7 +359,15 @@ Set a port to follow a long run from a browser: the assets being described right
 
 A button pauses and resumes processing (`POST /api/pause`, `POST /api/resume`, with `Content-Type: application/json`). Pausing lets the assets in progress finish and starts no new one; monitor mode stops polling and catches up after resuming. The pause is not saved: processing always starts running.
 
-A **Settings** panel changes the prompt, the model (picked from the models the hosts serve), the number of assets processed in parallel and the reasoning effort while running. Changes apply to the next assets; descriptions already written are not touched. Set `IMMICH_ANALYZE_SETTINGS_FILE` (for example `/data/settings.json` on a mounted volume) to keep them across restarts: the file then takes precedence over the environment until "Back to defaults" deletes it.
+A **Settings** panel changes, while running, the prompt, the model (picked from the models the hosts serve), the number of assets processed in parallel, the reasoning effort, which assets to describe (overwrite policy), prompt enrichment, the Immich rendition and the image size sent to the model, the timeout and the retries. Changes apply to the next assets; descriptions already written are not touched. Two **Actions** need combined mode for the second one to restart:
+- **New pass over the library** stops the current pass (assets already started finish) and starts again from the beginning of the library: useful after changing the prompt with the overwrite policy set to `all`.
+- **Erase AI descriptions and start over** waits for the assets in progress, removes every `[AI]...[/AI]` block from the library (text written by hand around them is kept; every API key's library is covered), then starts a new pass.
+
+**Try these settings on a photo** (in the Settings panel) describes one photo — pasted Immich link or ID, a random photo, or "try" next to a recent result — with the settings being edited, saved or not, and shows the description, the time it took and the exact prompt sent (after enrichment). Nothing is written to Immich, and the settings in effect do not change.
+
+**All AI descriptions** pages through every description with an `[AI]` block in Immich (50 per page, every API key's library), with an optional word to search for; each entry links to Immich and can be tried with other settings. **Log** shows the latest 500 log lines (the `RUST_LOG` lines; console-only progress output is not included).
+
+Set `IMMICH_ANALYZE_SETTINGS_FILE` (for example `/data/settings.json` on a mounted volume) to keep them across restarts: the file then takes precedence over the environment until "Back to defaults" deletes it.
 
 ```yaml
     environment:
@@ -363,7 +377,7 @@ A **Settings** panel changes the prompt, the model (picked from the models the h
       - "8090:8090"
 ```
 
-The page has no authentication and shows thumbnails and descriptions of your library: only publish it on a trusted network, or put it behind your reverse proxy's authentication. The estimate counts assets that will be skipped (already described) as remaining, so it is pessimistic right after a restart.
+Set `IMMICH_ANALYZE_STATUS_PASSWORD` to protect the page with a password (HTTP Basic authentication, user `admin` unless `IMMICH_ANALYZE_STATUS_USER` says otherwise; `curl -u admin:password` works for `/api/*`). Without a password the page shows thumbnails and descriptions of your library and lets anyone change the settings: only publish it on a trusted network, or put it behind your reverse proxy's authentication. Basic authentication sends the password in clear over plain HTTP; use HTTPS through a reverse proxy if the page is reachable from outside your network. The estimate counts assets that will be skipped (already described) as remaining, so it is pessimistic right after a restart.
 
 ### Enable Debug Logging
 ```bash

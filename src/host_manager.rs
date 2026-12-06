@@ -254,6 +254,23 @@ enum HostCheck {
     Failed(AnalysisError),
 }
 
+/// Options of one analysis request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestOptions {
+    /// Model requested.
+    pub model_name: String,
+    /// Reasoning effort sent with the request, if any.
+    pub reasoning_effort: Option<String>,
+    /// Timeout of one request, in seconds.
+    pub timeout: u64,
+    /// Attempts when every host fails (`None` = no limit).
+    pub max_retries: Option<NonZeroU32>,
+    /// Delay between attempts.
+    pub retry_delay: Duration,
+    /// Longest edge of the image sent, in pixels.
+    pub max_image_size: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct HostManager {
     hosts: Vec<String>,
@@ -418,15 +435,53 @@ impl HostManager {
         prompt: &str,
         asset_id: Uuid,
     ) -> Result<ImageAnalysisResult, AnalysisError> {
+        self.analyze_image_with(image_data, prompt, asset_id, &self.current_options())
+            .await
+    }
+
+    /// The request options in effect: the status page settings when they are initialized,
+    /// the values given to [`HostManager::new`] otherwise.
+    #[must_use]
+    pub fn current_options(&self) -> RequestOptions {
+        RequestOptions {
+            model_name: settings::model_or(&self.model_name),
+            reasoning_effort: settings::reasoning_effort(),
+            timeout: settings::get(|tunables| tunables.timeout, self.timeout),
+            max_retries: settings::get(
+                |tunables| NonZeroU32::new(tunables.max_retries),
+                self.max_retries,
+            ),
+            retry_delay: settings::get(
+                |tunables| Duration::from_secs(tunables.retry_delay),
+                self.retry_delay,
+            ),
+            max_image_size: settings::get(|tunables| tunables.max_image_size, self.max_image_size),
+        }
+    }
+
+    /// Same as [`HostManager::analyze_image`], with explicit request options (used to try a
+    /// prompt or a model from the status page without changing the settings).
+    ///
+    /// # Errors
+    /// Same as [`HostManager::analyze_image`].
+    pub async fn analyze_image_with(
+        &self,
+        image_data: Bytes,
+        prompt: &str,
+        asset_id: Uuid,
+        options: &RequestOptions,
+    ) -> Result<ImageAnalysisResult, AnalysisError> {
         info!(
             "Starting {:?} analysis for asset: {asset_id}",
             self.interface
         );
-        // The status page can change the model and reasoning effort while running.
-        let model_name = settings::model_or(&self.model_name);
-        debug!("Model: {model_name}, Timeout: {}s", self.timeout);
+        let model_name = options.model_name.as_str();
+        let timeout = options.timeout;
+        let max_retries = options.max_retries;
+        let retry_delay = options.retry_delay;
+        debug!("Model: {model_name}, Timeout: {timeout}s");
 
-        let max_image_size = self.max_image_size;
+        let max_image_size = options.max_image_size;
         let base64_image = tokio::task::spawn_blocking(move || {
             image_bytes_to_png_base64(image_data, asset_id, max_image_size)
         })
@@ -438,8 +493,8 @@ impl HostManager {
 
         let request_body = self.interface.with_reasoning_effort(
             self.interface
-                .build_request_body(&model_name, prompt, &base64_image),
-            settings::reasoning_effort().as_deref(),
+                .build_request_body(model_name, prompt, &base64_image),
+            options.reasoning_effort.as_deref(),
         );
         drop(base64_image);
 
@@ -450,12 +505,11 @@ impl HostManager {
         loop {
             attempt = attempt.saturating_add(1);
 
-            if self.max_retries.is_some() || attempt > 1 {
+            if max_retries.is_some() || attempt > 1 {
                 info!(
                     "Retry attempt {}/{} for image {}",
                     attempt,
-                    self.max_retries
-                        .map_or_else(|| "∞".to_owned(), |max| max.to_string()),
+                    max_retries.map_or_else(|| "∞".to_owned(), |max| max.to_string()),
                     asset_id
                 );
             }
@@ -476,7 +530,11 @@ impl HostManager {
                 let url = format!("{}{}", host.trim_end_matches('/'), endpoint);
                 info!("Making {:?} request to: {}", self.interface, url);
 
-                let mut request = self.client.post(&url).json(&request_body);
+                let mut request = self
+                    .client
+                    .post(&url)
+                    .timeout(Duration::from_secs(timeout))
+                    .json(&request_body);
 
                 if self.interface.supports_bearer_auth() {
                     if let Some(api_key) = &self.api_key {
@@ -494,13 +552,10 @@ impl HostManager {
                     }
                 }
 
-                match tokio::time::timeout(
-                    Duration::from_secs(self.timeout.saturating_add(1)),
-                    async {
-                        debug!("Sending {:?} request...", self.interface);
-                        request.send().await
-                    },
-                )
+                match tokio::time::timeout(Duration::from_secs(timeout.saturating_add(1)), async {
+                    debug!("Sending {:?} request...", self.interface);
+                    request.send().await
+                })
                 .await
                 {
                     Ok(Ok(response)) => {
@@ -643,13 +698,13 @@ impl HostManager {
                 return Err(last_err.clone());
             }
 
-            if self.max_retries.is_none_or(|max| attempt < max.get()) {
+            if max_retries.is_none_or(|max| attempt < max.get()) {
                 info!(
                     "All hosts failed for {}, waiting {}s before retry",
                     asset_id,
-                    self.retry_delay.as_secs()
+                    retry_delay.as_secs()
                 );
-                tokio::time::sleep(self.retry_delay).await;
+                tokio::time::sleep(retry_delay).await;
             } else {
                 break;
             }

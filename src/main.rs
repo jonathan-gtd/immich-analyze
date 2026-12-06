@@ -2,13 +2,14 @@
 
 use clap::Parser as _;
 use immich_analyze::{
+    actions,
     args::{Args, OverwritePolicy},
     asset_processing::{display_results, process_assets_concurrently},
     config::MonitorConfig,
     health,
     host_manager::HostManager,
     immich_api::ApiProvider,
-    monitor,
+    journal, monitor,
     progress::Indicator,
     settings::{self, Tunables},
     status,
@@ -24,7 +25,8 @@ rust_i18n::i18n!("locales", fallback = "en");
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logger to enable debug logging
-    env_logger::init();
+    // Console logging as before, plus the latest lines kept for the status page.
+    journal::init();
 
     let system_locale = get_system_locale();
     let available_locales = rust_i18n::available_locales!();
@@ -46,12 +48,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     // Optional status web page
-    let status_bind = args.status_bind.clone();
-    let status_port = args.status_port;
-    let status_immich_url = args.immich_api_url.clone();
-    tokio::spawn(async move {
-        status::start_status_server(status_bind, status_port, status_immich_url).await;
-    });
+    let page_config = status::PageConfig {
+        bind: args.status_bind.clone(),
+        port: args.status_port,
+        immich_url: args.immich_api_url.clone(),
+        user: args.status_user.clone(),
+        password: args
+            .status_password
+            .clone()
+            .filter(|password| !password.is_empty()),
+    };
+    tokio::spawn(status::start_status_server(page_config));
 
     // Create data access based on mode
     let immich_api_provider = {
@@ -96,6 +103,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             model_name: args.model_name.clone(),
             parallel: args.max_concurrent.clamp(1, settings::MAX_PARALLEL),
             reasoning_effort: args.reasoning_effort.clone(),
+            enrich_prompt: args.enrich_prompt,
+            overwrite_policy: args.effective_overwrite_policy(),
+            thumbnail_size: args.thumbnail_size,
+            max_image_size: args.max_image_size,
+            timeout: args.timeout,
+            max_retries: args.max_retries,
+            retry_delay: args.retry_delay_seconds,
         },
         args.settings_file.clone(),
     );
@@ -118,6 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     status::set_host_manager(Arc::clone(&host_manager));
+    actions::configure(Arc::clone(&immich_api_provider), args.combined);
 
     if !args.no_preflight_model_check
         && let Err(err) = host_manager
@@ -164,24 +179,29 @@ async fn run_combined_mode(
         let locale_clone = locale.to_owned();
         let host_manager_clone = Arc::clone(&host_manager);
         tokio::spawn(async move {
-            println!("{}", rust_i18n::t!("main.processing_existing_images"));
-            if let Err(err) = run_batch_mode(
-                &args_clone,
-                &immich_api_provider_clone,
-                &locale_clone,
-                host_manager_clone,
-            )
-            .await
-            {
-                eprintln!(
-                    "{}",
-                    rust_i18n::t!(
-                        "error.batch_mode_failed",
-                        error = format_error_chain(err.as_ref())
-                    )
-                );
+            // One pass over the library, then another each time the status page asks for one.
+            loop {
+                let generation = actions::generation();
+                println!("{}", rust_i18n::t!("main.processing_existing_images"));
+                if let Err(err) = run_batch_mode(
+                    &args_clone,
+                    &immich_api_provider_clone,
+                    &locale_clone,
+                    Arc::clone(&host_manager_clone),
+                )
+                .await
+                {
+                    eprintln!(
+                        "{}",
+                        rust_i18n::t!(
+                            "error.batch_mode_failed",
+                            error = format_error_chain(err.as_ref())
+                        )
+                    );
+                }
+                println!("{}", rust_i18n::t!("main.batch_mode_completed"));
+                actions::wait_for_new_pass(generation).await;
             }
-            println!("{}", rust_i18n::t!("main.batch_mode_completed"));
         })
     };
     println!(
